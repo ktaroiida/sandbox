@@ -133,7 +133,7 @@ $('mix').innerHTML=Object.entries(TRACKS).map(([k,t])=>`<label>${t[3]} <span id=
 $('mix').querySelectorAll('input').forEach(el=>el.oninput=()=>{let k=el.dataset.track;levels[k]=+el.value;$('vol-'+k).textContent=Math.round(levels[k]*100)+'%';if(gains[k]&&ctx)gains[k].gain.setTargetAtTime(levels[k],ctx.currentTime,.025)});
 
 function remember(n){nodes.push(n);return n}
-const guitarSynthCache=new Map(), guitarSampleCache=new Map(), voiceCache=new Map();
+const guitarSynthCache=new Map(), guitarSampleCache=new Map(), voiceNoteCache=new Map();
 const GNOTES=['C','Cs','D','Ds','E','F','Fs','G','Gs','A','As','B'];
 const gNoteName=p=>GNOTES[p%12]+(Math.floor(p/12)-1);
 
@@ -232,18 +232,34 @@ function drum(e,t){const p=e.p,vel=e.v/127,g=ctx.createGain();g.connect(gains.dr
  const n=remember(ctx.createBufferSource()), filter=ctx.createBiquadFilter();n.buffer=noise;const cym=[42,46,49].includes(p),d=p===49?.48:p===46?.23:p===42?.055:p===37?.042:.13;filter.type=cym?'highpass':'bandpass';filter.frequency.value=cym?6500:p===37?1450:1800;filter.Q.value=cym?.65:1.2;n.connect(filter).connect(g);g.gain.setValueAtTime(vel*(p===49?.13:cym?.075:p===37?.13:.27),t);g.gain.exponentialRampToValueAtTime(.0001,t+d);n.start(t);n.stop(t+d+.015)
 }
 
-async function loadVoices(uniqueDice){
- const tasks=uniqueDice.map(async d=>{
-  if(voiceCache.has(d))return;
+async function loadVoiceNotes(uniquePitches){
+ const tasks=uniquePitches.map(async p=>{
+  if(voiceNoteCache.has(p))return;
   try{
-   const res=await fetch(`vocal/v${d}.mp3`);
+   const res=await fetch(`vocal/n${p}.mp3`);
    if(!res.ok)throw new Error(res.statusText);
    const arr=await res.arrayBuffer();
    const buf=await ctx.decodeAudioData(arr);
-   voiceCache.set(d,buf);
-  }catch(err){voiceCache.set(d,null);}
+   voiceNoteCache.set(p,buf);
+  }catch(err){voiceNoteCache.set(p,null);}
  });
  await Promise.all(tasks);
+}
+
+function playVoiceNote(e,t,vocalBus){
+ const buf=voiceNoteCache.get(e.p);
+ if(!buf)return false;
+ const src=remember(ctx.createBufferSource()), g=ctx.createGain();
+ src.buffer=buf;
+ const dur=e.d*stepSec*e.g, amp=(e.v/127)*1.15;
+ g.gain.setValueAtTime(0.0001,t);
+ g.gain.linearRampToValueAtTime(amp,t+0.005);
+ g.gain.setValueAtTime(amp,t+Math.max(0.01,dur-0.025));
+ g.gain.exponentialRampToValueAtTime(0.0001,t+dur+0.055);
+ src.connect(g).connect(vocalBus);
+ src.start(t);
+ src.stop(t+dur+0.07);
+ return true;
 }
 
 $('reference').onplay=()=>stop();
@@ -253,9 +269,9 @@ async function play(){
   ctx=ctx||new (window.AudioContext||window.webkitAudioContext)();await ctx.resume();
   $('play').disabled=true;$('stop').disabled=false;
   const ev=events();
-  const unique=[...new Set(dice)], uniquePitches=[...new Set(ev.keys.map(e=>Math.max(40,Math.min(67,e.p))))];
-  if(unique.some(d=>!voiceCache.has(d))||uniquePitches.some(p=>!guitarSampleCache.has(p)))$('status').textContent='音声サンプルを読み込み中…';
-  await Promise.all([loadVoices(unique),loadGuitars(uniquePitches)]);
+  const uniqueLead=[...new Set(ev.lead.map(e=>e.p))], uniquePitches=[...new Set(ev.keys.map(e=>Math.max(40,Math.min(67,e.p))))];
+  if(uniqueLead.some(p=>!voiceNoteCache.has(p))||uniquePitches.some(p=>!guitarSampleCache.has(p)))$('status').textContent='音声サンプルを読み込み中…';
+  await Promise.all([loadVoiceNotes(uniqueLead),loadGuitars(uniquePitches)]);
   if(token!==playToken)return;
 
   master=ctx.createGain();master.gain.value=.82;
@@ -267,10 +283,10 @@ async function play(){
   guitarHp.connect(gains.keys);
 
   const vocalHp=ctx.createBiquadFilter();vocalHp.type='highpass';vocalHp.frequency.value=160;
-  const vocalLp=ctx.createBiquadFilter();vocalLp.type='lowpass';vocalLp.frequency.value=3400;
-  const vocalComp=ctx.createDynamicsCompressor();vocalComp.threshold.value=-20;vocalComp.ratio.value=2.3;
-  const vocalDelay=ctx.createDelay(0.5);vocalDelay.delayTime.value=0.065;
-  const vocalWet=ctx.createGain();vocalWet.gain.value=0.09;
+  const vocalLp=ctx.createBiquadFilter();vocalLp.type='lowpass';vocalLp.frequency.value=3800;
+  const vocalComp=ctx.createDynamicsCompressor();vocalComp.threshold.value=-18;vocalComp.ratio.value=2.2;
+  const vocalDelay=ctx.createDelay(0.5);vocalDelay.delayTime.value=0.055;
+  const vocalWet=ctx.createGain();vocalWet.gain.value=0.06;
   vocalHp.connect(vocalLp).connect(vocalComp);
   vocalComp.connect(gains.lead);
   vocalComp.connect(vocalDelay).connect(vocalWet).connect(gains.lead);
@@ -280,25 +296,11 @@ async function play(){
 
   startTime=ctx.currentTime+.08;playing=true;
   let usedFallback=false;
-  for(let i=0;i<16;i++){
-   const buf=voiceCache.get(dice[i]);
-   const barTime=startTime+5.0+i*2.5;
-   if(buf){
-    const src=remember(ctx.createBufferSource()), g=ctx.createGain();
-    src.buffer=buf;
-    const off=1.002667+i*2.5, dur=i===15?3.1:2.44;
-    g.gain.setValueAtTime(0.0001,barTime);
-    g.gain.linearRampToValueAtTime(1.55,barTime+0.012);
-    g.gain.setValueAtTime(1.55,barTime+dur-0.025);
-    g.gain.linearRampToValueAtTime(0.0001,barTime+dur);
-    src.connect(g).connect(vocalHp);
-    src.start(barTime,off,dur);
-   }else{
+  for(const e of ev.lead){
+   if(!playVoiceNote(e,startTime+e.t*stepSec,vocalHp)){
     usedFallback=true;
+    toneHumFallback(e,startTime+e.t*stepSec,vocalHp);
    }
-  }
-  if(usedFallback){
-   for(const e of ev.lead)toneHumFallback(e,startTime+e.t*stepSec,vocalHp);
   }
   for(const e of ev.keys)playGuitarNote(e,startTime+e.t*stepSec+(e.shift||0),guitarHp);
   for(const e of ev.bass)toneBass(e,startTime+e.t*stepSec);
